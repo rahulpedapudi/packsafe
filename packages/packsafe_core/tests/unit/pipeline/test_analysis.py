@@ -65,6 +65,17 @@ class TestAnalysisPipeline:
         assert outcome.context.request.name == "testpkg"
         MockScoreEngine.return_value.calculate.assert_called_once()
 
+        # --perf plumbing: the outcome carries an immutable snapshot taken
+        # before the run's recorder/session were torn down. Stages are mocked
+        # (no HTTP), so cache stats are zero but the pipeline's own coverage /
+        # score_engine spans must be present.
+        assert outcome.duration_seconds >= 0
+        assert isinstance(outcome.perf_spans, tuple)
+        assert any(s.name == "score_engine" for s in outcome.perf_spans)
+        assert outcome.cache_hits == 0
+        assert outcome.cache_misses == 0
+        assert dict(outcome.live_requests_by_host) == {}
+
     @pytest.mark.asyncio
     @patch("packsafe_core.pipeline.analysis.ExistenceStage")
     async def test_an_011_package_not_found(self, MockExist, pipeline, request_pypi):

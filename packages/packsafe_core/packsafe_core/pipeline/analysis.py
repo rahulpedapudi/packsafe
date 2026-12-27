@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 
+from ..db.cache import ResponseCacheStore
 from ..exceptions import PackageNotFoundError
 from ..models.package import PackageRequest
 from ..models.result import AnalysisOutcome
@@ -47,7 +48,10 @@ class AnalysisPipeline:
         """
         recorder = PerfRecorder()
         token = set_current_perf(recorder)
-        http_session = HttpSession()
+        # Phase 3: the pipeline's session is the cached one — every collector's
+        # live fetch now also populates/serves the ~/.packsafe response cache.
+        # Standalone collector sessions remain uncached (session_scope default).
+        http_session = HttpSession(cache=ResponseCacheStore())
         try:
             return await self._run_detailed(request, http_session=http_session)
         finally:
@@ -173,7 +177,20 @@ class AnalysisPipeline:
             len(context.provenance),
         )
         current_perf().log_summary(logger, wall_seconds=elapsed)
-        return AnalysisOutcome(score=score, context=context)
+        # Snapshot perf + cache stats NOW: run_detailed's finally block tears
+        # down the recorder (contextvar reset) and closes the session right
+        # after this returns, so this is the last moment the data exists.
+        # The CLI's --perf section reads only these frozen copies.
+        cache_stats = http_session.cache_stats()
+        return AnalysisOutcome(
+            score=score,
+            context=context,
+            perf_spans=tuple(current_perf().spans()),
+            duration_seconds=elapsed,
+            cache_hits=cache_stats["hits"],
+            cache_misses=cache_stats["misses"],
+            live_requests_by_host=http_session.host_counts(),
+        )
 
 
 async def main():

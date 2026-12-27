@@ -472,7 +472,11 @@ class GitHubCollector:
             )
 
         now = datetime.now(UTC)
-        since_90d = (now - timedelta(days=90)).isoformat()
+        # Date-only (not full timestamp) on purpose: a timestamped `since`
+        # changes every run, which would make the Phase 3 cache key differ
+        # every run and never hit. Date granularity shifts the 90-day window
+        # by <1 day — immaterial for a recent-activity count.
+        since_90d = (now - timedelta(days=90)).date().isoformat()
 
         try:
             # Owner/repo come from the URL, so none of these depend on each other.

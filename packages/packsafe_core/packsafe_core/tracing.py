@@ -101,6 +101,98 @@ class SpanRecord:
     detail: str | None = None
 
 
+@dataclass(frozen=True)
+class PerfHttpRow:
+    """One HTTP source's spans aggregated: requests to a source are often concurrent,
+    so a per-call share of wall time is meaningless — total and average are not."""
+
+    source: str
+    calls: int
+    total_seconds: float
+    avg_seconds: float
+    outcomes: tuple[str, ...] = ()  # non-ok outcomes seen, sorted
+
+
+@dataclass(frozen=True)
+class PerfSummary:
+    """Structured view over one run's spans — the single source both renderers use.
+
+    `log_summary()` (file) and the CLI's `--perf` section (Rich) both consume
+    this, so the terminal can never disagree with the log by construction.
+    """
+
+    wall_seconds: float
+    stage_total_seconds: float
+    bottleneck: SpanRecord | None
+    stages: tuple[SpanRecord, ...]  # slowest first
+    http: tuple[PerfHttpRow, ...]  # by total, slowest first
+    http_total_seconds: float
+    compute: tuple[SpanRecord, ...]  # slowest first
+    compute_total_seconds: float
+
+
+def summarize_perf(
+    spans: Iterable[SpanRecord], wall_seconds: float | None = None
+) -> PerfSummary:
+    """Groups raw spans into the structured summary. Pure: no recording, no I/O.
+
+    Works on any span list — a live recorder's, or the immutable snapshot an
+    `AnalysisOutcome` carries after its run's recorder has been discarded.
+    """
+    span_list = list(spans)
+    stages = tuple(
+        sorted(
+            (s for s in span_list if s.kind == STAGE_KIND),
+            key=lambda s: s.seconds,
+            reverse=True,
+        )
+    )
+    compute = tuple(
+        sorted(
+            (s for s in span_list if s.kind == COMPUTE_KIND),
+            key=lambda s: s.seconds,
+            reverse=True,
+        )
+    )
+
+    grouped: dict[str, list[SpanRecord]] = {}
+    for span in span_list:
+        if span.kind == HTTP_KIND:
+            grouped.setdefault(span.name, []).append(span)
+    http_rows = tuple(
+        sorted(
+            (
+                PerfHttpRow(
+                    source=name,
+                    calls=len(group),
+                    total_seconds=sum(s.seconds for s in group),
+                    avg_seconds=sum(s.seconds for s in group) / len(group),
+                    outcomes=tuple(
+                        sorted({s.outcome for s in group if s.outcome != "ok"})
+                    ),
+                )
+                for name, group in grouped.items()
+            ),
+            key=lambda r: r.total_seconds,
+            reverse=True,
+        )
+    )
+
+    stage_total = sum(s.seconds for s in stages)
+    return PerfSummary(
+        # Fallback matches log_summary's historical behavior: without an
+        # explicit wall time, stage time is the only clock available.
+        wall_seconds=wall_seconds if wall_seconds is not None else stage_total,
+        stage_total_seconds=stage_total,
+        bottleneck=stages[0] if stages else None,
+        stages=stages,
+        http=http_rows,
+        http_total_seconds=sum(r.total_seconds for r in http_rows),
+        compute=compute,
+        compute_total_seconds=sum(s.seconds for s in compute),
+    )
+
+
 class PerfRecorder:
     """Collects span timings for the end-of-run performance summary.
 
@@ -142,67 +234,39 @@ class PerfRecorder:
         found = self.spans(kind)
         return max(found, key=lambda s: s.seconds) if found else None
 
+    def summary(self, wall_seconds: float | None = None) -> PerfSummary:
+        """The structured summary of everything recorded so far."""
+        return summarize_perf(self._spans, wall_seconds)
+
     @staticmethod
-    def _render_table(
+    def _log_span_rows(
         logger: logging.Logger,
         title: str,
-        spans: list[SpanRecord],
+        spans: tuple[SpanRecord, ...],
         wall_seconds: float,
         *,
         note: str | None = None,
-        show_share: bool = True,
-        aggregate: bool = False,
     ) -> None:
+        """One `perf …` block (stages or scoring), slowest first, with wall shares."""
         if not spans:
             return
-
         total = sum(s.seconds for s in spans)
-        if show_share:
-            header = (
-                f"perf {title} | {len(spans)} span(s) | sum={fmt_duration(total)} | "
-                f"share_of_wall={100.0 * total / wall_seconds if wall_seconds else 0.0:.1f}%"
-            )
-        else:
-            header = f"perf {title} | {len(spans)} span(s) | sum={fmt_duration(total)}"
+        header = (
+            f"perf {title} | {len(spans)} span(s) | sum={fmt_duration(total)} | "
+            f"share_of_wall={100.0 * total / wall_seconds if wall_seconds else 0.0:.1f}%"
+        )
         logger.info("%s%s", header, f" | {note}" if note else "")
 
-        if aggregate:
-            # Requests to one source are often issued concurrently, so a per-call share of
-            # wall time would be meaningless. Total and average per call are not.
-            grouped: dict[str, list[SpanRecord]] = {}
-            for span in spans:
-                grouped.setdefault(span.name, []).append(span)
-            rows = sorted(
-                grouped.items(), key=lambda kv: sum(s.seconds for s in kv[1]), reverse=True
+        width = max(len(s.name) for s in spans)
+        for span in spans:
+            share = (
+                f"{100.0 * span.seconds / wall_seconds if wall_seconds else 0.0:6.1f}%"
             )
-            width = max(len(name) for name, _ in rows)
-            for name, group in rows:
-                spent = sum(s.seconds for s in group)
-                outcomes = sorted({s.outcome for s in group if s.outcome != "ok"})
-                logger.info(
-                    "perf   %-*s calls=%-3d total=%-18s avg=%-18s%s",
-                    width,
-                    name,
-                    len(group),
-                    fmt_duration(spent),
-                    fmt_duration(spent / len(group)),
-                    f"outcome={','.join(outcomes)}" if outcomes else "",
-                )
-            return
-
-        rows = sorted(spans, key=lambda s: s.seconds, reverse=True)
-        width = max(len(s.name) for s in rows)
-        for span in rows:
-            if show_share:
-                share = f"{100.0 * span.seconds / wall_seconds if wall_seconds else 0.0:6.1f}%"
-                share_text = f"{share}  "
-            else:
-                share_text = " " * 8
             logger.info(
                 "perf   %-*s %s%s outcome=%s%s",
                 width,
                 span.name,
-                share_text,
+                f"{share}  ",
                 fmt_duration(span.seconds).ljust(8),
                 span.outcome,
                 f" | {span.detail}" if span.detail else "",
@@ -211,39 +275,53 @@ class PerfRecorder:
     def log_summary(
         self, logger: logging.Logger, wall_seconds: float | None = None
     ) -> None:
-        """Logs the performance breakdown, slowest first, grouped by span kind."""
-        total = wall_seconds if wall_seconds is not None else self.total(STAGE_KIND)
+        """Logs the performance breakdown, slowest first, grouped by span kind.
+
+        Output format is unchanged from the pre-summary implementation; it is
+        now rendered from the same structured summary the CLI's `--perf`
+        section uses, so the two can never disagree.
+        """
+        summary = self.summary(wall_seconds)
+        total = summary.wall_seconds
         logger.info("=" * 100)
         logger.info(
             "PERFORMANCE SUMMARY | wall=%s | stage_time=%s | stages run concurrently, "
             "so stage_time can exceed wall time",
             fmt_duration(total),
-            fmt_duration(self.total(STAGE_KIND)),
+            fmt_duration(summary.stage_total_seconds),
         )
 
-        slowest = self.slowest(STAGE_KIND)
-        if slowest:
+        if summary.bottleneck:
             logger.info(
                 "PERFORMANCE BOTTLENECK | stage=%s took %s (%.1f%% of wall)",
-                slowest.name,
-                fmt_duration(slowest.seconds),
-                100.0 * slowest.seconds / total if total else 0.0,
+                summary.bottleneck.name,
+                fmt_duration(summary.bottleneck.seconds),
+                100.0 * summary.bottleneck.seconds / total if total else 0.0,
             )
 
-        self._render_table(logger, "stages", self.spans(STAGE_KIND), total)
-        self._render_table(
-            logger,
-            "network (nested within stages)",
-            self.spans(HTTP_KIND),
-            total,
-            note="included in stage time; requests per source may be concurrent",
-            show_share=False,
-            aggregate=True,
-        )
-        self._render_table(
+        self._log_span_rows(logger, "stages", summary.stages, total)
+        if summary.http:
+            logger.info(
+                "perf network (nested within stages) | %d span(s) | sum=%s"
+                " | included in stage time; requests per source may be concurrent",
+                sum(r.calls for r in summary.http),
+                fmt_duration(summary.http_total_seconds),
+            )
+            width = max(len(r.source) for r in summary.http)
+            for row in summary.http:
+                logger.info(
+                    "perf   %-*s calls=%-3d total=%-18s avg=%-18s%s",
+                    width,
+                    row.source,
+                    row.calls,
+                    fmt_duration(row.total_seconds),
+                    fmt_duration(row.avg_seconds),
+                    f"outcome={','.join(row.outcomes)}" if row.outcomes else "",
+                )
+        self._log_span_rows(
             logger,
             "scoring (nested within pipeline)",
-            self.spans(COMPUTE_KIND),
+            summary.compute,
             total,
             note="included in total wall time",
         )

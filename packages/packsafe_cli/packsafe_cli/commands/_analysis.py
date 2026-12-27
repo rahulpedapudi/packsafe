@@ -51,6 +51,22 @@ ecosystem_option = Annotated[
 # Declared here for the same reason as the options above: `--explain` is a request for
 # something derived from a finished analysis, so any command that finishes an analysis can
 # offer it, and its wording must not drift between them.
+# Same shared-declaration rationale as --explain: any command that finishes an
+# analysis can offer --perf, and its wording must not drift between them. The
+# perf data behind it (spans + cache stats) is snapshotted onto the outcome by
+# the pipeline; rendering is presentation-only and cannot affect the verdict.
+perf_option = Annotated[
+    bool,
+    typer.Option(
+        "--perf",
+        help=(
+            "Print a performance report after the main report: wall time, "
+            "per-stage and per-source timings, and cache hits/misses. The same "
+            "data is always written to the log file; this only surfaces it here."
+        ),
+    ),
+]
+
 explain_option = Annotated[
     bool,
     typer.Option(

@@ -5,11 +5,13 @@ import typer
 from rich.console import Console
 
 from ..display.inspect import render_inspection
+from ..display.perf import render_perf
 from ..explain import explain_and_render
 from ._analysis import (
     ecosystem_option,
     explain_option,
     log_verdict,
+    perf_option,
     run_analysis,
     version_option,
 )
@@ -33,6 +35,7 @@ def inspect(
         ),
     ] = False,
     explain: explain_option = False,
+    perf: perf_option = False,
 ):
     """Show everything PackSafe knows about a package."""
     logger.info(f"Inspecting Package - {package_name}")
@@ -41,6 +44,10 @@ def inspect(
     log_verdict(outcome)
 
     render_inspection(console, outcome, expand=show_all)
+
+    # Same placement rationale as analyze: presentation-only, after the report.
+    if perf:
+        render_perf(console, outcome)
 
     # Last, and outside run_analysis, for the reason given in `analyze`.
     if explain:

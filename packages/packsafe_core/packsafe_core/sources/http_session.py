@@ -23,9 +23,14 @@ WHAT IT DELIBERATELY DOES NOT DO:
   secondary-rate-limit responses, OSV treats 404 as MISSING evidence, ...),
   so collectors keep their existing retry loops and just call ``get``/``post``
   per attempt. The semaphore is acquired per attempt, never held across a sleep.
-* No caching: that is Phase 3 (SQLite response cache). This session is the
-  seam Phase 3 will hook into, which is why all traffic funnels through
-  :meth:`request`/:meth:`stream` here.
+* Response caching (Phase 3): when constructed with a ``ResponseCacheStore``
+  (the pipeline does this; standalone collector use does not), ``request()``
+  serves fresh cached responses from SQLite and stores 200s on a live fetch,
+  with per-key single-flight locking so concurrent identical requests fetch
+  once. ``stream()`` (archive downloads) is never cached here — Phase 4 owns
+  archives, content-addressed by SHA-256. Cache failures never fail a
+  request: the session disables caching for the rest of the run and fetches
+  live. See ``db/cache.py`` for the disposable-cache principles.
 
 OWNERSHIP RULE (important):
 Whoever creates an ``HttpSession`` closes it (the pipeline does, in a finally
@@ -45,6 +50,15 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 import httpx
+
+# Runtime import is safe: db.cache depends on config/models only, never on
+# sources — the dependency arrow is one-way (session -> cache store).
+from ..db.cache import (
+    CachedResponse,
+    ResponseCacheStore,
+    cache_key_for,
+    policy_for_host,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +92,17 @@ class HttpSession:
         limits: httpx.Limits | None = None,
         per_host_limit: int = DEFAULT_PER_HOST_LIMIT,
         host_limits: dict[str, int] | None = None,
+        cache: ResponseCacheStore | None = None,
     ) -> None:
+        # Phase 3: caching is opt-in. The pipeline injects a ResponseCacheStore;
+        # standalone collector sessions (session_scope without `cache=`) stay
+        # uncached, preserving their pre-Phase-3 behavior exactly.
+        self._cache = cache
+        self._cache_hits = 0
+        self._cache_misses = 0
+        # Per-key single-flight locks (created lazily in _lock_for). Entries
+        # live as long as the session — fine for a run/batch-scoped session.
+        self._key_locks: dict[str, asyncio.Lock] = {}
         # An injected client is borrowed (caller owns/closes it); a client we
         # build from transport/timeout/limits is ours to close in aclose().
         self._owns_client = client is None
@@ -112,8 +136,17 @@ class HttpSession:
         return self._counts[host]
 
     def host_counts(self) -> dict[str, int]:
-        """Snapshot of per-host request counts."""
+        """Snapshot of per-host *live network* request counts.
+
+        Cache hits do not increment these — they measure actual traffic,
+        which is what rate-limit budgets and benchmarks care about.
+        """
         return dict(self._counts)
+
+    def cache_stats(self) -> dict[str, int]:
+        """Cache hits/misses for this session (miss = live fetch performed
+        for a cacheable request; uncacheable hosts/methods count neither)."""
+        return {"hits": self._cache_hits, "misses": self._cache_misses}
 
     # -- internals -------------------------------------------------------------
 
@@ -128,11 +161,133 @@ class HttpSession:
     # -- requests ----------------------------------------------------------------
 
     async def request(self, method: str, url: str | httpx.URL, **kwargs) -> httpx.Response:
-        """One request under the host's in-flight cap. Retries stay with callers."""
+        """One request under the host's in-flight cap. Retries stay with callers.
+
+        With a cache store injected, cacheable hosts (see db.cache.HOST_POLICIES)
+        go through the cached path; everything else is a direct live fetch.
+        """
         host = _host_of(url)
+        if self._cache is not None:
+            source, ttl_hours = policy_for_host(host)
+            if ttl_hours is not None:
+                return await self._request_cached(
+                    method, url, host, source, ttl_hours, **kwargs
+                )
+        return await self._fetch_live(method, url, host, **kwargs)
+
+    async def _fetch_live(
+        self, method: str, url: str | httpx.URL, host: str, **kwargs
+    ) -> httpx.Response:
+        """Live request under the host cap; the *only* place counts increment."""
         self._counts[host] += 1
         async with self._semaphore_for(host):
             return await self._client.request(method, url, **kwargs)
+
+    def _lock_for(self, cache_key: str) -> asyncio.Lock:
+        # No await between check and set, so this is atomic under asyncio's
+        # cooperative scheduling — no separate guard lock needed.
+        lock = self._key_locks.get(cache_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._key_locks[cache_key] = lock
+        return lock
+
+    async def _cache_get(self, cache_key: str) -> CachedResponse | None:
+        """Cache read that can never fail the request: on any store error,
+        caching is disabled for the rest of this run (log once) and the
+        caller proceeds live. A broken cache must cost speed, not correctness.
+        """
+        if self._cache is None:
+            return None
+        try:
+            return await self._cache.get(cache_key)
+        except Exception as e:  # noqa: BLE001 - deliberate: cache errors degrade to live fetch
+            logger.warning(
+                "response cache disabled for rest of run after error: %s: %s",
+                type(e).__name__,
+                e,
+            )
+            self._cache = None
+            return None
+
+    def _synthetic_response(
+        self, method: str, url: str | httpx.URL, hit: CachedResponse
+    ) -> httpx.Response:
+        """Rebuilds an httpx.Response from stored bytes + whitelisted headers.
+
+        Adds provenance headers so anything downstream can tell a replay from
+        a fetch and how old the data is. Collectors only read status_code,
+        headers (e.g. GitHub `link`) and json() — all preserved.
+        """
+        headers = dict(hit.headers)
+        headers["x-packsafe-cache-hit"] = "1"
+        headers["x-packsafe-fetched-at"] = hit.fetched_at.isoformat()
+        return httpx.Response(
+            hit.status_code,
+            content=hit.payload,
+            headers=headers,
+            request=httpx.Request(method, str(url)),
+        )
+
+    async def _request_cached(
+        self,
+        method: str,
+        url: str | httpx.URL,
+        host: str,
+        source: str,
+        ttl_hours: float,
+        **kwargs,
+    ) -> httpx.Response:
+        """Cache-aware request: hit -> replay; miss -> single-flight live fetch + store."""
+        cache_key = cache_key_for(method, str(url), kwargs)
+
+        hit = await self._cache_get(cache_key)
+        if hit is not None:
+            self._cache_hits += 1
+            logger.debug(
+                "http cache hit | source=%s host=%s key=%s fetched_at=%s",
+                source,
+                host,
+                cache_key[:19],
+                hit.fetched_at.isoformat(),
+            )
+            return self._synthetic_response(method, url, hit)
+
+        # Single-flight: concurrent identical requests wait for the first
+        # fetcher instead of stampeding the API (and the GitHub quota).
+        async with self._lock_for(cache_key):
+            # Re-check: the task ahead of us may have filled the cache.
+            hit = await self._cache_get(cache_key)
+            if hit is not None:
+                self._cache_hits += 1
+                return self._synthetic_response(method, url, hit)
+
+            self._cache_misses += 1
+            response = await self._fetch_live(method, url, host, **kwargs)
+
+            # Store policy lives here + store: only 200s, size-capped in store.
+            # Errors (incl. unreadable bodies) skip storage silently — a
+            # transient failure must never become a permanent cached answer.
+            if self._cache is not None and response.status_code == 200:
+                try:
+                    await self._cache.put(
+                        cache_key,
+                        source=source,
+                        url=str(url),
+                        status_code=response.status_code,
+                        content_type=response.headers.get("content-type"),
+                        headers=dict(response.headers),
+                        payload=response.content,
+                        ttl_hours=ttl_hours,
+                    )
+                except Exception as e:  # noqa: BLE001 - deliberate, see _cache_get
+                    logger.warning(
+                        "response cache disabled for rest of run after error: %s: %s",
+                        type(e).__name__,
+                        e,
+                    )
+                    self._cache = None
+            return response
 
     async def get(self, url: str | httpx.URL, **kwargs) -> httpx.Response:
         return await self.request("GET", url, **kwargs)

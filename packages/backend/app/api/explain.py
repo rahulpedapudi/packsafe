@@ -39,12 +39,15 @@ async def explain(body: ExplainRequestBody) -> ExplanationResponse:
         # A body that does not parse. 422 with the field name is more useful to the
         # client than a generic 500, and the message carries no prompt content.
         logger.info("explain request rejected | %s", e)
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from e
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)
+        ) from e
     except ExplainError as e:
         # The provider is unreachable, unauthenticated, rate-limited, or refused. The
         # client's analysis is unaffected - it already has its score - so this is a 502
         # the caller should degrade past, not a failure of the request itself.
         logger.warning("explain upstream failure | %s", e)
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail="explanation provider unavailable"
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="explanation provider unavailable",
         ) from e

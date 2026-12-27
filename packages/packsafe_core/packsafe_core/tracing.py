@@ -7,7 +7,9 @@ here:
   produced, its outcome and how long it took.
 * :func:`log_http` - one consistent line per outbound request, including retries, so
   network time can be attributed to a source.
-* :data:`perf` - accumulates timings and renders the end-of-run performance summary.
+* :func:`current_perf` - the run-scoped :class:`PerfRecorder` that accumulates timings
+  and renders the end-of-run performance summary. Run-scoped (via a context variable)
+  so concurrent analyses never mix spans; see Phase 1 notes at ``perf`` below.
 
 Every record uses lazy ``%``-style logging arguments, so DEBUG-only detail is never
 formatted when the level is not enabled.
@@ -19,6 +21,7 @@ import logging
 import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -247,7 +250,59 @@ class PerfRecorder:
         logger.info("=" * 100)
 
 
+# ---------------------------------------------------------------------------
+# Run-scoped perf recorder (Phase 1)
+# ---------------------------------------------------------------------------
+# WHY: `perf` used to be one process-global recorder, reset at the start of every
+# pipeline run. That is fine for one CLI invocation, but the moment two analyses run
+# concurrently (the batch API in Phase 5, or tests using asyncio.gather), they would
+# reset and append to the same list and every summary would be a mix of both runs.
+#
+# HOW: the current recorder lives in a ContextVar. `asyncio.gather` copies the
+# context into each child task, so stages running concurrently *within* one run all
+# record into that run's recorder, while two separate runs (separate tasks) each set
+# their own. The pipeline sets it via perf_scope()/set_current_perf() and resets it
+# in a finally block.
+#
+# `perf` remains as a fallback for code that runs outside a pipeline run (a collector
+# or the score engine used standalone, e.g. in unit tests): spans recorded there go
+# to the fallback instead of being discarded or crashing on a missing recorder.
+
 perf = PerfRecorder()
+
+_current_perf: ContextVar[PerfRecorder | None] = ContextVar(
+    "packsafe_current_perf", default=None
+)
+
+
+def current_perf() -> PerfRecorder:
+    """The recorder for the current run, or the legacy fallback outside a run."""
+    return _current_perf.get() or perf
+
+
+def set_current_perf(recorder: PerfRecorder) -> Token[PerfRecorder | None]:
+    """Installs ``recorder`` as current for this context; keep the token to undo it."""
+    return _current_perf.set(recorder)
+
+
+def reset_current_perf(token: Token[PerfRecorder | None]) -> None:
+    """Undoes a matching :func:`set_current_perf` (call in a finally block)."""
+    _current_perf.reset(token)
+
+
+@contextmanager
+def perf_scope(recorder: PerfRecorder | None = None) -> Iterator[PerfRecorder]:
+    """Runs the block with its own recorder current; always restores the previous one.
+
+    The previous recorder is restored even when the block raises, so a crashed run
+    cannot leak its spans into whatever runs next in this context.
+    """
+    active = recorder or PerfRecorder()
+    token = set_current_perf(active)
+    try:
+        yield active
+    finally:
+        reset_current_perf(token)
 
 
 class StageOutcome(str, Enum):
@@ -347,11 +402,11 @@ def stage_trace(
         span.elapsed = time.perf_counter() - span.started_at
         span.fail(f"{type(exc).__name__}: {exc}")
         span.log_end()
-        perf.record(name, span.elapsed, outcome=span.outcome.value)
+        current_perf().record(name, span.elapsed, outcome=span.outcome.value)
         raise
     span.elapsed = time.perf_counter() - span.started_at
     span.log_end()
-    perf.record(
+    current_perf().record(
         name,
         span.elapsed,
         outcome=span.outcome.value,
@@ -395,7 +450,7 @@ def log_http(
     # Recorded regardless of level: the per-request line is optional, the network time
     # in the performance summary is not.
     if elapsed is not None:
-        perf.record(
+        current_perf().record(
             f"http:{source}",
             elapsed,
             kind=HTTP_KIND,
@@ -407,4 +462,4 @@ def log_compute(
     logger: logging.Logger, name: str, elapsed: float, *, detail: str | None = None
 ) -> None:
     """Records a CPU-bound scoring phase so it is distinguishable from I/O time."""
-    perf.record(name, elapsed, kind=COMPUTE_KIND, detail=detail)
+    current_perf().record(name, elapsed, kind=COMPUTE_KIND, detail=detail)

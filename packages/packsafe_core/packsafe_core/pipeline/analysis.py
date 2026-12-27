@@ -7,8 +7,16 @@ from ..models.package import PackageRequest
 from ..models.result import AnalysisOutcome
 from ..models.scoring import ScoreResult
 from ..scoring.engine import ScoreEngine
+from ..sources.http_session import HttpSession
 from ..sources.pypi import PyPIRegistry
-from ..tracing import fmt_duration, fmt_fields, perf
+from ..tracing import (
+    PerfRecorder,
+    current_perf,
+    fmt_duration,
+    fmt_fields,
+    reset_current_perf,
+    set_current_perf,
+)
 from .context import AnalysisContext
 from .coverage import compute_coverage_tier
 from .stages.archive import ArchiveStage
@@ -28,12 +36,30 @@ class AnalysisPipeline:
         return (await self.run_detailed(request)).score
 
     async def run_detailed(self, request: PackageRequest) -> AnalysisOutcome:
-        """Runs the analysis and returns the score with the evidence it was derived from."""
+        """Runs the analysis and returns the score with the evidence it was derived from.
 
+        Phase 1 + Phase 2 wiring: each run gets a FRESH perf recorder (installed
+        via a context variable, so concurrent runs in the same process each see
+        only their own spans) and ONE shared HttpSession (pooled client +
+        per-host caps, injected into every collector). Both are torn down in the
+        finally block — the context-token reset must happen even when a stage
+        raises, or the next run in this context would inherit stale spans.
+        """
+        recorder = PerfRecorder()
+        token = set_current_perf(recorder)
+        http_session = HttpSession()
+        try:
+            return await self._run_detailed(request, http_session=http_session)
+        finally:
+            await http_session.aclose()
+            reset_current_perf(token)
+
+    async def _run_detailed(
+        self, request: PackageRequest, *, http_session: HttpSession
+    ) -> AnalysisOutcome:
         analysis_start = time.perf_counter()
-        # Spans accumulate per process, so a second analysis in the same process would
-        # otherwise report the first run's timings too.
-        perf.reset()
+        # No perf.reset() anymore: run_detailed installed a fresh recorder for
+        # exactly this run (Phase 1), so spans from earlier runs cannot leak in.
 
         logger.info("=" * 100)
         logger.info(
@@ -54,7 +80,11 @@ class AnalysisPipeline:
 
         # creates respective registry based on the ecosystem
         # currently only supports PyPI
-        registry = PyPIRegistry() if request.ecosystem == "pypi" else None
+        registry = (
+            PyPIRegistry(http_session=http_session)
+            if request.ecosystem == "pypi"
+            else None
+        )
         logger.info(
             "orchestration | registry=%s | batch1=[existence] -> batch2=[vulnerability, "
             "repository, dependency, archive] (concurrent) -> batch3=[license, identity] "
@@ -74,16 +104,16 @@ class AnalysisPipeline:
                 fmt_fields({"package": request.name, "ecosystem": request.ecosystem}),
                 fmt_duration(elapsed),
             )
-            perf.log_summary(logger, wall_seconds=elapsed)
+            current_perf().log_summary(logger, wall_seconds=elapsed)
             raise PackageNotFoundError(request.name, request.ecosystem)
 
         # Archive runs alongside the other existence-dependent stages: it only needs
         # context.package, which ExistenceStage has already populated.
         await asyncio.gather(
-            VulnerabilityStage().execute(context),
-            RepositoryStage().execute(context),
-            DependencyStage().execute(context),
-            ArchiveStage().execute(context),
+            VulnerabilityStage(http_session=http_session).execute(context),
+            RepositoryStage(http_session=http_session).execute(context),
+            DependencyStage(http_session=http_session).execute(context),
+            ArchiveStage(http_session=http_session).execute(context),
         )
 
         # License needs license_file_found from the archive; Identity needs the
@@ -104,13 +134,13 @@ class AnalysisPipeline:
             context.dependencies.status,
             fmt_duration(time.perf_counter() - coverage_start),
         )
-        perf.record("coverage", time.perf_counter() - coverage_start)
+        current_perf().record("coverage", time.perf_counter() - coverage_start)
 
         # Score Engine
 
         score_start = time.perf_counter()
         score = ScoreEngine().calculate(context)
-        perf.record("score_engine", time.perf_counter() - score_start)
+        current_perf().record("score_engine", time.perf_counter() - score_start)
 
         elapsed = time.perf_counter() - analysis_start
 
@@ -142,7 +172,7 @@ class AnalysisPipeline:
             len({p.source for p in context.provenance}),
             len(context.provenance),
         )
-        perf.log_summary(logger, wall_seconds=elapsed)
+        current_perf().log_summary(logger, wall_seconds=elapsed)
         return AnalysisOutcome(score=score, context=context)
 
 

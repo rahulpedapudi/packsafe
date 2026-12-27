@@ -16,6 +16,7 @@ import httpx
 
 from ..config import settings
 from ..tracing import log_http
+from .http_session import HttpSession, session_scope
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,10 @@ class EPSSCollector:
         self,
         timeout: tuple[float, float] = (5.0, 20.0),
         max_retries: int = 2,
+        http_session: HttpSession | None = None,
     ) -> None:
+        # Phase 2: shared session when injected; standalone = short-lived session.
+        self._http_session = http_session
         self.timeout = httpx.Timeout(
             connect=timeout[0], read=timeout[1], write=10.0, pool=10.0
         )
@@ -63,11 +67,9 @@ class EPSSCollector:
 
         results: dict[str, tuple[float, float]] = {}
 
-        async with httpx.AsyncClient(
-            timeout=self.timeout, follow_redirects=True
-        ) as client:
+        async with session_scope(self._http_session, timeout=self.timeout) as http:
             for chunk in self._chunks(wanted, EPSS_CHUNK_SIZE):
-                results.update(await self._fetch_chunk(client, chunk))
+                results.update(await self._fetch_chunk(http, chunk))
 
         logger.info(
             "epss fetch complete | requested=%d returned=%d | missing_from_response=%d "
@@ -87,14 +89,14 @@ class EPSSCollector:
         return results
 
     async def _fetch_chunk(
-        self, client: httpx.AsyncClient, chunk: list[str]
+        self, http: HttpSession, chunk: list[str]
     ) -> dict[str, tuple[float, float]]:
         params = {"cve": ",".join(chunk)}
 
         for attempt in range(self.max_retries + 1):
             request_start = time.perf_counter()
             try:
-                resp = await client.get(settings.EPSS_BASE_URL, params=params)
+                resp = await http.get(settings.EPSS_BASE_URL, params=params)
                 request_elapsed = time.perf_counter() - request_start
 
                 log_http(

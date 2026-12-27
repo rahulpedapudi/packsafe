@@ -12,11 +12,17 @@ from ..exceptions import RegistryAPIError
 from ..models.evidence import EvidenceProvenance, RegistryEvidence
 from ..models.package import EcosystemType, PackageIdentity, PackageRequest
 from ..tracing import fmt_duration, fmt_fields, log_http
+from .http_session import HttpSession, session_scope
 
 logger = logging.getLogger(__name__)
 
 
 class PyPIRegistry:
+    def __init__(self, http_session: HttpSession | None = None) -> None:
+        # Injected by the pipeline (Phase 2): shared pooled client for the whole
+        # run. None = standalone use, session_scope() creates a short-lived one.
+        self._http_session = http_session
+
     async def exists(
         self, package: PackageRequest
     ) -> tuple[
@@ -31,9 +37,9 @@ class PyPIRegistry:
         )
 
         try:
-            async with httpx.AsyncClient() as client:
+            async with session_scope(self._http_session) as http:
                 network_start = time.perf_counter()
-                response = await client.get(url, timeout=5)
+                response = await http.get(url, timeout=5)
                 network_elapsed = time.perf_counter() - network_start
 
                 log_http(
@@ -75,9 +81,7 @@ class PyPIRegistry:
             # translation to a PackSafe exception has to happen here. Catching
             # RegistryAPIError instead would never fire: nothing below raises it.
             logger.error("pypi fetch failed for %s: %s", package.name, e)
-            raise RegistryAPIError(
-                f"Could not fetch the data from pypi: {e}"
-            ) from e
+            raise RegistryAPIError(f"Could not fetch the data from pypi: {e}") from e
         finally:
             elapsed = time.perf_counter() - start
             logger.info("pypi lookup complete | duration=%s", fmt_duration(elapsed))
@@ -245,49 +249,24 @@ class PyPIRegistry:
     # fetch stats from packsafe backend server
     # async def get_stats(self, package: PackageRequest): ...
 
-    # ! Not Ideal for production, use bigquery instead
+    # Phase 0 decision (see docs/scale-foundation-phases-0-2.md): the download-stats
+    # backend route is disabled (router commented out in backend/app/main.py; the
+    # BigQuery query needs server-side credentials), so this call could only ever
+    # fail and adoption already reported "unknown". Returning (None, None) keeps
+    # that honest semantics — a missing metric, never a fabricated zero — without
+    # paying a doomed localhost round-trip on every analysis. Re-enable in Phase 7
+    # (backend cache epic) behind the shared HttpSession + response cache.
     async def _fetch_downloads(
         self, package_name: str, version: str
     ) -> tuple[int | None, float | None]:
-        """Queries pypistats for recent 30d download counts without fabricating unmeasured growth."""
-        # stats_url = f"https://pypistats.org/api/packages/{package_name}/recent"
-
-        stats_url = (
-            f"{settings.PYPI_STATS_URL}/api/stats/pypi/{package_name}?version={version}"
+        """Download counts are not measured right now; see Phase 0 note above."""
+        logger.debug(
+            "pypi downloads | stats backend disabled (Phase 0 decision); "
+            "downloads_30d unknown for %s==%s",
+            package_name,
+            version,
         )
-        logger.info(
-            "pypi downloads fetch start | %s",
-            fmt_fields(
-                {
-                    "package": package_name,
-                    "requested_version": version,
-                }
-            ),
-        )
-        try:
-            async with httpx.AsyncClient() as client:
-                resp = await client.get(stats_url)
-                if resp.status_code == 200:
-                    data = resp.json().get("stats", [])
-                    download_count = data[0].get("download_count")
-
-                    logger.info(
-                        "pypi downloads | %s",
-                        fmt_fields(
-                            {
-                                "download_count": download_count,
-                                "requested_version": version,
-                            }
-                        ),
-                    )
-
-                if download_count is not None:
-                    # return None for growth rather than an ad-hoc approximation.
-                    return (int(download_count), None)
-        except Exception:
-            pass
         return (None, None)
-
 
 if __name__ == "__main__":
     pypi = PyPIRegistry()

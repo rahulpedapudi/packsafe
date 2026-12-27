@@ -3,12 +3,17 @@ import logging
 from ...models.evidence import EvidenceProvenance
 from ...pipeline.context import AnalysisContext
 from ...sources.github import GitHubCollector
+from ...sources.http_session import HttpSession
 from ...tracing import pick, stage_trace
 
 logger = logging.getLogger(__name__)
 
 
 class RepositoryStage:
+    def __init__(self, http_session: HttpSession | None = None) -> None:
+        # Phase 2: shared session when the pipeline injects one (see GitHubCollector).
+        self._http_session = http_session
+
     async def execute(self, context: AnalysisContext) -> None | EvidenceProvenance:
 
         with stage_trace(
@@ -24,7 +29,7 @@ class RepositoryStage:
                 span.skip("no repository URL declared by the registry")
                 return None
 
-            async with GitHubCollector() as github:
+            async with GitHubCollector(http_session=self._http_session) as github:
                 (repo_evidence, repo_evidence_provenance) = await github.collect(
                     context.package.repository_url
                 )

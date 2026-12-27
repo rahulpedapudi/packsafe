@@ -14,6 +14,7 @@ from ...models.static_analysis import (
 )
 from ...pipeline.context import AnalysisContext
 from ...sources.archive import ArchiveCollector, ExtractedArchive
+from ...sources.http_session import HttpSession
 from ...sources.safe_archive import ArchiveSecurityError
 from ...tracing import fmt_duration, pick, stage_trace
 
@@ -31,8 +32,14 @@ class ArchiveStage:
     rather than failing the pipeline.
     """
 
-    def __init__(self, collector: ArchiveCollector | None = None) -> None:
-        self.collector = collector or ArchiveCollector()
+    def __init__(
+        self,
+        collector: ArchiveCollector | None = None,
+        http_session: HttpSession | None = None,
+    ) -> None:
+        # Phase 2: an explicit collector wins; otherwise the shared session is
+        # handed to the default collector so downloads are host-capped.
+        self.collector = collector or ArchiveCollector(http_session=http_session)
 
     async def execute(self, context: AnalysisContext) -> None:
         with stage_trace(
@@ -106,6 +113,8 @@ class ArchiveStage:
             finally:
                 if archive is not None:
                     archive.cleanup()
+                # Closes only a collector-owned client; an injected shared
+                # session stays open for the rest of the run (pipeline closes it).
                 await self.collector.aclose()
 
     def _analyze(self, archive: ExtractedArchive) -> StaticAnalysisEvidence:

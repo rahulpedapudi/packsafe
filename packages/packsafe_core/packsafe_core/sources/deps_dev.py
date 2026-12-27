@@ -12,6 +12,7 @@ import httpx
 from ..config import settings
 from ..models.dependencies import DependencyEvidence
 from ..tracing import log_http
+from .http_session import HttpSession, session_scope
 from .normalizers.dependency import DependencyNormalizer
 
 logger = logging.getLogger(__name__)
@@ -26,7 +27,10 @@ class DepsDevCollector:
         self,
         timeout: tuple[float, float] = (5.0, 15.0),
         max_retries: int = 2,
+        http_session: HttpSession | None = None,
     ) -> None:
+        # Phase 2: shared session when injected; standalone = short-lived session.
+        self._http_session = http_session
 
         self.base_url = self.BASE_URL
 
@@ -42,8 +46,8 @@ class DepsDevCollector:
         for attempt in range(self.max_retries + 1):
             request_start = time.perf_counter()
             try:
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
-                    resp = await client.get(url)
+                async with session_scope(self._http_session, timeout=self.timeout) as http:
+                    resp = await http.get(url)
                 request_elapsed = time.perf_counter() - request_start
 
                 log_http(
@@ -267,8 +271,8 @@ class DepsDevCollector:
         lib_url = f"https://libraries.io/api/{eco_norm}/{encoded_pkg}"
         request_start = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.get(lib_url)
+            async with session_scope(self._http_session, timeout=self.timeout) as http:
+                resp = await http.get(lib_url)
             request_elapsed = time.perf_counter() - request_start
 
             log_http(

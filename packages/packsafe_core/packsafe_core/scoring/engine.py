@@ -21,7 +21,7 @@ from ..sources.normalizers.vulnerability import (
     VulnerabilityDeduplicator,
     is_version_affected,
 )
-from ..tracing import COMPUTE_KIND, fmt_duration, fmt_fields, fmt_value, perf
+from ..tracing import COMPUTE_KIND, current_perf, fmt_duration, fmt_fields, fmt_value
 from .attribution.engine import AttributionEngine
 from .categories.engine import CategoryScoringEngine
 from .confidence.engine import ConfidenceEngine
@@ -159,7 +159,7 @@ class ScoreEngine:
         # 1. Extract and evaluate all metrics (includes canonical vulnerability risk evaluation)
         step_start = time.perf_counter()
         metric_results = self.metric_registry.extract_and_evaluate_all(evidence)
-        perf.record(
+        current_perf().record(
             "compute:metric_extraction",
             time.perf_counter() - step_start,
             kind=COMPUTE_KIND,
@@ -249,7 +249,7 @@ class ScoreEngine:
         # 3. Compute category scores
         step_start = time.perf_counter()
         categories = self.category_engine.calculate_all(metric_results)
-        perf.record(
+        current_perf().record(
             "compute:category_scoring",
             time.perf_counter() - step_start,
             kind=COMPUTE_KIND,
@@ -292,7 +292,7 @@ class ScoreEngine:
         # 5. Evaluate Security Gates with findings
         step_start = time.perf_counter()
         gate_results = self.gate_engine.evaluate(evidence, immutable_findings)
-        perf.record(
+        current_perf().record(
             "compute:gate_evaluation",
             time.perf_counter() - step_start,
             kind=COMPUTE_KIND,
@@ -355,7 +355,7 @@ class ScoreEngine:
         # 7. Compute Confidence
         step_start = time.perf_counter()
         confidence = self.confidence_engine.calculate(evidence, metric_results)
-        perf.record(
+        current_perf().record(
             "compute:confidence",
             time.perf_counter() - step_start,
             kind=COMPUTE_KIND,
@@ -377,7 +377,7 @@ class ScoreEngine:
             risk_level=risk,
             decision=decision,
         )
-        perf.record(
+        current_perf().record(
             "compute:attribution",
             time.perf_counter() - step_start,
             kind=COMPUTE_KIND,

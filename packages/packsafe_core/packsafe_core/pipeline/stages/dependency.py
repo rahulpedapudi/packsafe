@@ -2,14 +2,16 @@ import logging
 
 from ...pipeline.context import AnalysisContext
 from ...sources.deps_dev import DepsDevCollector
+from ...sources.http_session import HttpSession
 from ...tracing import pick, stage_trace
 
 logger = logging.getLogger(__name__)
 
 
 class DependencyStage:
-    def __init__(self):
-        self.deps_dev = DepsDevCollector()
+    def __init__(self, http_session: HttpSession | None = None) -> None:
+        # Phase 2: shared session when the pipeline injects one.
+        self.deps_dev = DepsDevCollector(http_session=http_session)
 
     async def execute(self, context: AnalysisContext):
 

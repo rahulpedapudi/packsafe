@@ -282,6 +282,7 @@ import httpx
 from ..config import settings
 from ..models.evidence import EvidenceProvenance, RepositoryEvidence
 from ..tracing import fmt_fields, log_http
+from .http_session import HttpSession
 
 logger = logging.getLogger(__name__)
 
@@ -296,7 +297,12 @@ class GitHubCollector:
         client: httpx.AsyncClient | None = None,
         timeout: tuple[float, float] = (5.0, 15.0),
         max_retries: int = 2,
+        http_session: HttpSession | None = None,
     ) -> None:
+        # Phase 2: when the pipeline injects a shared HttpSession, requests go
+        # through it (pooled + per-host capped) and aclose() must not close it.
+        # Standalone: _get_client() lazily builds our own pooled client, as before.
+        self._http_session = http_session
 
         self.token = token or os.environ.get("GITHUB_TOKEN")
         self.timeout = httpx.Timeout(
@@ -335,12 +341,19 @@ class GitHubCollector:
     ) -> httpx.Response | None:
         """Execute HTTP request with exponential backoff retry logic."""
 
-        client = self._get_client()
-
         for attempt in range(self.max_retries + 1):
             request_start = time.perf_counter()
             try:
-                resp = await client.get(url, headers=headers, params=params)
+                # Phase 2 dispatch: shared session (capped) when injected,
+                # otherwise our own lazily-pooled client (standalone behavior).
+                if self._http_session is not None:
+                    resp = await self._http_session.get(
+                        url, headers=headers, params=params
+                    )
+                else:
+                    resp = await self._get_client().get(
+                        url, headers=headers, params=params
+                    )
                 request_elapsed = time.perf_counter() - request_start
 
                 log_http(
@@ -449,6 +462,14 @@ class GitHubCollector:
 
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        else:
+            # Phase 2 budget guard: anonymous GitHub allows 60 req/h and one
+            # collect() spends ~3, so ~20 packages exhausts it and evidence
+            # silently degrades to MISSING. Say so up front instead.
+            logger.warning(
+                "github collect | anonymous auth (60 req/h budget, ~3 calls for "
+                "this repo); set GITHUB_TOKEN before running larger audits"
+            )
 
         now = datetime.now(UTC)
         since_90d = (now - timedelta(days=90)).isoformat()

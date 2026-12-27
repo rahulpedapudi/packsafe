@@ -21,6 +21,7 @@ import httpx
 
 from ..config import settings
 from ..tracing import fmt_duration, log_http
+from .http_session import HttpSession, session_scope
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,11 @@ class KEVCollector:
         cache_ttl_seconds: int = 86400,  # 24 hours
         timeout: tuple[float, float] = (5.0, 30.0),
         cache_path: Path | None = None,
+        http_session: HttpSession | None = None,
     ) -> None:
+        # Phase 2: shared session when injected (only the live refetch uses it;
+        # the disk/memory cache path above is unchanged).
+        self._http_session = http_session
         self.cache_ttl = cache_ttl_seconds
         self.timeout = httpx.Timeout(
             connect=timeout[0], read=timeout[1], write=10.0, pool=10.0
@@ -147,11 +152,9 @@ class KEVCollector:
         return catalog
 
     async def _fetch_live(self) -> dict[str, KEVEntry]:
-        async with httpx.AsyncClient(
-            timeout=self.timeout, follow_redirects=True
-        ) as client:
+        async with session_scope(self._http_session, timeout=self.timeout) as http:
             request_start = time.perf_counter()
-            resp = await client.get(settings.CISA_FEED_URL)
+            resp = await http.get(settings.CISA_FEED_URL)
             request_elapsed = time.perf_counter() - request_start
 
             log_http(

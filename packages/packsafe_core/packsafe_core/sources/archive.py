@@ -10,12 +10,15 @@ import tarfile
 import tempfile
 import time
 import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 
 from ..tracing import fmt_duration, log_http
+from .http_session import HttpSession
 from .safe_archive import ArchiveSecurityError, SafeArchiveExtractor
 
 logger = logging.getLogger(__name__)
@@ -61,7 +64,13 @@ class ArchiveCollector:
         timeout: tuple[float, float] = (5.0, 15.0),
         max_retries: int = 2,
         client: httpx.AsyncClient | None = None,
+        http_session: HttpSession | None = None,
     ) -> None:
+        # Phase 2: an injected HttpSession streams through the shared client
+        # under the per-host cap (so a future batch cannot open ten 50MB
+        # downloads against files.pythonhosted.org at once). We never close an
+        # injected session — aclose() only closes clients we created.
+        self._http_session = http_session
         self.extractor = extractor or SafeArchiveExtractor()
         self.timeout = httpx.Timeout(
             connect=timeout[0], read=timeout[1], write=10.0, pool=10.0
@@ -92,6 +101,17 @@ class ArchiveCollector:
         await self.aclose()
 
     # --------------------------------------------------------------- internals
+
+    @asynccontextmanager
+    async def _open_stream(self, download_url: str) -> AsyncIterator[httpx.Response]:
+        """Opens the download stream via the shared session when injected,
+        otherwise via our own lazily-pooled client (standalone behavior)."""
+        if self._http_session is not None:
+            async with self._http_session.stream("GET", download_url) as resp:
+                yield resp
+        else:
+            async with self._get_client().stream("GET", download_url) as resp:
+                yield resp
 
     def _archive_kind(self, url: str, archive_path: Path) -> str:
         """Pick the extraction strategy from the URL, falling back to magic bytes.
@@ -135,12 +155,11 @@ class ArchiveCollector:
 
         Returns the hex SHA-256 of the downloaded bytes.
         """
-        client = self._get_client()
         hasher = hashlib.sha256()
         total_bytes = 0
         request_start = time.perf_counter()
 
-        async with client.stream("GET", download_url) as resp:
+        async with self._open_stream(download_url) as resp:
             if resp.status_code != 200:
                 log_http(
                     logger,

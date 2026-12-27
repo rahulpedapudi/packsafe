@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from datetime import UTC, datetime
@@ -11,6 +12,7 @@ from ..models.package import EcosystemType
 from ..models.vulnerability import VulnerabilityEvidence, VulnerabilityItem
 from ..tracing import log_http
 from .helpers import calculate_severity
+from .http_session import HttpSession, session_scope
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +30,14 @@ class OSVCollector:
     """Queries OSV.dev for vulnerabilities affecting a package with retry and range parsing."""
 
     def __init__(
-        self, timeout: tuple[float, float] = (5.0, 15.0), max_retries: int = 2
+        self,
+        timeout: tuple[float, float] = (5.0, 15.0),
+        max_retries: int = 2,
+        http_session: HttpSession | None = None,
     ) -> None:
+        # Phase 2: shared session when the pipeline injects one; standalone use
+        # falls back to a short-lived session (session_scope) with our timeout.
+        self._http_session = http_session
         self.timeout = httpx.Timeout(
             connect=timeout[0], read=timeout[1], write=10.0, pool=10.0
         )
@@ -55,12 +63,12 @@ class OSVCollector:
 
         now = datetime.now(UTC)
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with session_scope(self._http_session, timeout=self.timeout) as http:
             # auto retrying
             for attempt in range(self.max_retries + 1):
                 try:
                     request_start = time.perf_counter()
-                    resp = await client.post(settings.OSV_BASE_URL, json=payload)
+                    resp = await http.post(settings.OSV_BASE_URL, json=payload)
                     request_elapsed = time.perf_counter() - request_start
 
                     log_http(
@@ -233,7 +241,7 @@ class OSVCollector:
                             backoff,
                             attempt + 1,
                         )
-                        time.sleep(backoff)
+                        await asyncio.sleep(backoff)
                         continue
                     elif resp.status_code >= 500:
                         backoff = 0.5 * (2**attempt)
@@ -244,7 +252,7 @@ class OSVCollector:
                             backoff,
                             attempt + 1,
                         )
-                        time.sleep(backoff)
+                        await asyncio.sleep(backoff)
                         continue
                     else:
                         logger.warning(
@@ -274,7 +282,7 @@ class OSVCollector:
                         e,
                     )
                     if attempt < self.max_retries:
-                        time.sleep(0.5 * (2**attempt))
+                        await asyncio.sleep(0.5 * (2**attempt))
                     else:
                         logger.warning(
                             "osv fetch | gave up after %d attempts; vulnerability "

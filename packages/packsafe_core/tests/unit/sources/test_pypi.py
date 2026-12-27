@@ -1,11 +1,11 @@
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from packsafe_core.config import settings
 from packsafe_core.exceptions import RegistryAPIError
 from packsafe_core.models.package import EcosystemType, PackageRequest
+from packsafe_core.sources.http_session import HttpSession
 from packsafe_core.sources.pypi import PyPIRegistry
 
 
@@ -14,22 +14,25 @@ def pypi_registry():
     return PyPIRegistry()
 
 
+def _registry_with_handler(handler) -> PyPIRegistry:
+    """PyPIRegistry on an in-memory transport: no socket, handler sees every request.
+
+    Phase 2 changed PyPI lookups to go through the shared HttpSession; injecting a
+    MockTransport session is the supported seam for tests (patching httpx.AsyncClient
+    no longer reaches the code, since the pipeline owns client construction).
+    """
+    return PyPIRegistry(
+        http_session=HttpSession(transport=httpx.MockTransport(handler))
+    )
+
+
 @pytest.fixture
 def mock_downloads_api():
-    """Isolates the pypistats lookup so extract_metadata never touches the network.
-
-    extract_metadata awaits _fetch_downloads, which opens its own AsyncClient and hits
-    settings.PYPI_STATS_URL. Unpatched it would attempt a real connection (and the
-    failure is swallowed by a broad except, so the suite would still pass).
+    """No-op since Phase 0: extract_metadata no longer calls the stats backend
+    (the route is disabled upstream), so there is no network to isolate. The
+    fixture is kept so existing test signatures stay unchanged.
     """
-    with patch("packsafe_core.sources.pypi.httpx.AsyncClient") as mock_client_class:
-        mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"stats": [{"download_count": 1234}]}
-        mock_client.get.return_value = mock_response
-        yield mock_client
+    yield None
 
 
 @pytest.fixture
@@ -76,20 +79,15 @@ def mock_pypi_response_full():
 
 class TestPyPIRegistry:
     @pytest.mark.asyncio
-    @patch("packsafe_core.sources.pypi.httpx.AsyncClient")
-    async def test_exists_success_full(
-        self, mock_client_class, pypi_registry, mock_pypi_response_full
-    ):
-        mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
+    async def test_exists_success_full(self, mock_pypi_response_full):
+        seen_urls: list[str] = []
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = mock_pypi_response_full
-        mock_client.get.return_value = mock_response
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            return httpx.Response(200, json=mock_pypi_response_full)
 
         req = PackageRequest(name="testpkg", version="1.2.3")
-        exists, metadata = await pypi_registry.exists(req)
+        exists, metadata = await _registry_with_handler(handler).exists(req)
 
         assert exists is True
         assert metadata is not None
@@ -119,36 +117,28 @@ class TestPyPIRegistry:
         )
         assert prov.source == "registry"
 
-        # Verify network call. extract_metadata also queries pypistats for download
-        # counts, so the metadata request is matched rather than being the only call.
-        mock_client.get.assert_any_call(
-            f"{settings.PYPI_BASE_URL}/testpkg/json", timeout=5
-        )
+        # Verify the metadata request happened (download stats are stubbed since
+        # Phase 0, so this is now the only outbound call).
+        assert f"{settings.PYPI_BASE_URL}/testpkg/json" in seen_urls
 
     @pytest.mark.asyncio
-    @patch("packsafe_core.sources.pypi.httpx.AsyncClient")
-    async def test_exists_not_found(self, mock_client_class, pypi_registry):
-        mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
-
-        mock_response = MagicMock()
-        mock_response.status_code = 404
-        mock_client.get.return_value = mock_response
+    async def test_exists_not_found(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404, json={})
 
         req = PackageRequest(name="unknownpkg")
-        exists, metadata = await pypi_registry.exists(req)
+        exists, metadata = await _registry_with_handler(handler).exists(req)
 
         assert exists is False
         assert metadata is None
 
     @pytest.mark.asyncio
-    @patch("packsafe_core.sources.pypi.httpx.AsyncClient")
-    async def test_exists_http_error(self, mock_client_class, pypi_registry):
-        mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
-        mock_client.get.side_effect = httpx.HTTPError("Network failure")
+    async def test_exists_http_error(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("Network failure", request=request)
 
         req = PackageRequest(name="errorpkg")
+        pypi_registry = _registry_with_handler(handler)
         # exists() translates httpx's own error hierarchy into a PackSafe exception,
         # so the transport error is re-raised as RegistryAPIError.
         with pytest.raises(
@@ -240,19 +230,13 @@ class TestPyPIRegistry:
         "pkg_name", ["fastapi", "django", "numpy", "pandas", "requests"]
     )
     @pytest.mark.asyncio
-    @patch("packsafe_core.sources.pypi.httpx.AsyncClient")
-    async def test_various_packages_mock(
-        self, mock_client_class, pypi_registry, pkg_name
-    ):
+    async def test_various_packages_mock(self, pkg_name):
         # Just ensure the flow works for varied names, using a simple valid response
-        mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"info": {"name": pkg_name, "version": "1.0"}}
-        mock_client.get.return_value = mock_response
+        def handler(request: httpx.Request) -> httpx.Response:
+            name = request.url.path.rstrip("/").split("/")[-2]
+            return httpx.Response(200, json={"info": {"name": name, "version": "1.0"}})
 
         req = PackageRequest(name=pkg_name)
-        exists, metadata = await pypi_registry.exists(req)
+        exists, metadata = await _registry_with_handler(handler).exists(req)
         assert exists is True
         assert metadata[0].name == pkg_name

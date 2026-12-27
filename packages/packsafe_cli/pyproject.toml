@@ -11,6 +11,7 @@ dependencies = [
     # The ceiling keeps a future breaking core from breaking already-installed CLIs;
     # raise it deliberately.
     "packsafe-core>=0.1.1,<0.2.0",
+    "packaging>=26.2",
     "typer>=0.12",
     "rich>=13.0",
 ]

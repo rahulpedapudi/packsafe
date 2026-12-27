@@ -21,6 +21,7 @@ packsafe analyze requests              # verdict: score, checks, risk factors
 packsafe inspect django -V 5.2.8      # every piece of evidence, with provenance
 packsafe install --pip requests       # gate, then install into the current environment
 packsafe install --uv requests        # same, via uv
+packsafe audit                       # score this project's deps (lockfile wins when present)
 ```
 
 `install` is the part that matters. It refuses to install a package the policy blocks,

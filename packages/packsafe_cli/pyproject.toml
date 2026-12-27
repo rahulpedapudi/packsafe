@@ -3,28 +3,28 @@ name = "packsafe"
 description = "Analyze and gate package installs on supply-chain risk."
 readme = "README.md"
 license = "Apache-2.0"
-version = "0.1.3"
+version = "0.2.0"
 requires-python = ">=3.11"
 dependencies = [
     # Floored at the first release carrying the Python 3.11 dataclass fix, so nobody
     # resolving this CLI ends up paired with a core that cannot be imported on 3.11.
     # The ceiling keeps a future breaking core from breaking already-installed CLIs;
     # raise it deliberately.
-    "packsafe-core>=0.1.1,<0.2.0",
+    "packsafe-core>=0.2.0",
     "packaging>=26.2",
     "typer>=0.12",
     "rich>=13.0",
 ]
 
 classifiers = [
-  "Development Status :: 3 - Alpha",
-  "Environment :: Console",
-  "Intended Audience :: Developers",
-  "Programming Language :: Python :: 3.11",
-  "Programming Language :: Python :: 3.12",
-  "Programming Language :: Python :: 3.13",
-  "Topic :: Security",
-  "Typing :: Typed",
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Typing :: Typed",
 ]
 
 [project.urls]
@@ -35,10 +35,7 @@ Issues = "https://github.com/rahulpedapudi/packsafe/issues"
 packsafe = "packsafe_cli.app:app"
 
 [dependency-groups]
-dev = [
-    "pytest>=8.3",
-    "pytest-asyncio>=0.24",
-]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.24"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

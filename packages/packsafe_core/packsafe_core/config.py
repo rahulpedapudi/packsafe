@@ -8,6 +8,8 @@ class Settings:
     APP_ROOT: Path = Path.home() / f".{APP_NAME}"
     APP_CONFIG: Path = APP_ROOT / "config.toml"
     APP_CACHE: Path = APP_ROOT / "cache.db"
+    # Phase 4: content-addressed archive cache lives next to cache.db
+    APP_ARCHIVES: Path = APP_ROOT / "archives"
 
     # sources
     PYPI_BASE_URL: str = "https://pypi.org/pypi"

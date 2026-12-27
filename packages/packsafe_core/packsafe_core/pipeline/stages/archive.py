@@ -14,6 +14,7 @@ from ...models.static_analysis import (
 )
 from ...pipeline.context import AnalysisContext
 from ...sources.archive import ArchiveCollector, ExtractedArchive
+from ...sources.archive_cache import ArchiveCache
 from ...sources.http_session import HttpSession
 from ...sources.safe_archive import ArchiveSecurityError
 from ...tracing import fmt_duration, pick, stage_trace
@@ -36,10 +37,17 @@ class ArchiveStage:
         self,
         collector: ArchiveCollector | None = None,
         http_session: HttpSession | None = None,
+        archive_cache: ArchiveCache | None = None,
     ) -> None:
         # Phase 2: an explicit collector wins; otherwise the shared session is
         # handed to the default collector so downloads are host-capped.
-        self.collector = collector or ArchiveCollector(http_session=http_session)
+        # Phase 4: ONE ArchiveCache instance is shared with the collector, so
+        # the extraction the collector publishes and the findings this stage
+        # stores land in the same cache entry.
+        self.archive_cache = archive_cache or ArchiveCache()
+        self.collector = collector or ArchiveCollector(
+            http_session=http_session, archive_cache=self.archive_cache
+        )
 
     async def execute(self, context: AnalysisContext) -> None:
         with stage_trace(
@@ -70,7 +78,15 @@ class ArchiveStage:
                 collect_elapsed = time.perf_counter() - analyze_start
 
                 static_start = time.perf_counter()
-                static_ev = await asyncio.to_thread(self._analyze, archive)
+                # Phase 4: findings are a pure function of the archive bytes,
+                # so a cached entry (same SHA-256) replays them verbatim —
+                # this replaces the worker-thread AST scan on warm runs.
+                # Invalid/non-hex hashes (tests, odd registries) simply miss.
+                static_ev = self.archive_cache.get_findings(archive.sha256)
+                findings_from_cache = static_ev is not None
+                if static_ev is None:
+                    static_ev = await asyncio.to_thread(self._analyze, archive)
+                    self.archive_cache.put_findings(archive.sha256, static_ev)
                 static_elapsed = time.perf_counter() - static_start
 
                 context.static_analysis = static_ev
@@ -86,6 +102,10 @@ class ArchiveStage:
 
                 span.output(
                     status=static_ev.status,
+                    # `is True` (not truthiness): spec-mocked archives in tests
+                    # hand back mock attributes that are truthy by accident.
+                    from_cache=getattr(archive, "_from_cache", False) is True
+                    or findings_from_cache,
                     archive_sha256=archive.sha256,
                     archive_size_bytes=archive.size_bytes,
                     files_extracted=len(archive.files),

@@ -18,6 +18,7 @@ from pathlib import Path
 import httpx
 
 from ..tracing import fmt_duration, log_http
+from .archive_cache import ArchiveCache
 from .http_session import HttpSession
 from .safe_archive import ArchiveSecurityError, SafeArchiveExtractor
 
@@ -39,13 +40,24 @@ class ExtractedArchive:
     size_bytes: int = 0
     extract_dir: Path | None = None
     _temp_dir: Path | None = field(default=None, repr=False)
+    # Phase 4: True when extract_dir is the shared cache entry — cleanup()
+    # must release the handle WITHOUT deleting the cached tree (other runs
+    # and concurrent analyses read the same files).
+    _from_cache: bool = field(default=False, repr=False)
 
     @property
     def file_count(self) -> int:
         return len(self.files)
 
     def cleanup(self) -> None:
-        """Removes the temporary directory. Safe to call more than once."""
+        """Releases this handle. Deletes only archives this handle owns (live
+        downloads in a temp dir); a cache-backed handle frees its reference
+        and leaves the shared cached tree intact. Safe to call more than once.
+        """
+        if self._from_cache:
+            self.extract_dir = None
+            self.files = ()
+            return
         if self._temp_dir is None:
             return
         shutil.rmtree(self._temp_dir, ignore_errors=True)
@@ -65,7 +77,12 @@ class ArchiveCollector:
         max_retries: int = 2,
         client: httpx.AsyncClient | None = None,
         http_session: HttpSession | None = None,
+        archive_cache: ArchiveCache | None = None,
     ) -> None:
+        # Phase 4: shared content-addressed cache (one instance per stage run,
+        # injected by ArchiveStage; standalone collectors get a default-root
+        # instance). Pass ArchiveCache(enabled=False) to opt out entirely.
+        self.archive_cache = archive_cache or ArchiveCache()
         # Phase 2: an injected HttpSession streams through the shared client
         # under the per-host cap (so a future batch cannot open ten 50MB
         # downloads against files.pythonhosted.org at once). We never close an
@@ -224,7 +241,33 @@ class ArchiveCollector:
         The returned handle owns a temporary directory; call ``cleanup()`` on it.
         Raises :class:`ArchiveSecurityError` if the archive is oversized, unsafe, or
         does not match ``expected_sha256``.
+
+        Phase 4: when the registry-supplied hash already has a cache entry
+        (bytes identical by definition of SHA-256, and entries are only
+        published after hash verification), the cached extraction is
+        returned instead — no download, no re-extraction. The returned
+        handle is marked ``_from_cache``; cleanup() on it must not delete
+        the shared tree.
         """
+        if expected_sha256:
+            cached = await asyncio.to_thread(
+                self.archive_cache.load_extracted, expected_sha256
+            )
+            if cached is not None:
+                sha, extract_dir, files, size_bytes = cached
+                logger.info(
+                    "archive cache hit | sha256=%s files=%d (no download/extraction)",
+                    sha,
+                    len(files),
+                )
+                return ExtractedArchive(
+                    files=files,
+                    sha256=sha,
+                    size_bytes=size_bytes,
+                    extract_dir=extract_dir,
+                    _from_cache=True,
+                )
+
         temp_dir = Path(tempfile.mkdtemp(prefix="packsafe_pkg_"))
         archive_path = temp_dir / "distribution_archive"
         extract_dir = temp_dir / "extracted"
@@ -270,6 +313,18 @@ class ArchiveCollector:
                 len(extracted),
                 size_bytes,
                 fmt_duration(extract_elapsed),
+            )
+
+            # Phase 4: publish under the *verified* hash (calculated_sha was
+            # checked against expected_sha256 above). Best-effort inside the
+            # cache (copy+rename); failures leave the live temp handle valid.
+            await asyncio.to_thread(
+                self.archive_cache.publish,
+                calculated_sha,
+                extract_dir,
+                size_bytes=size_bytes,
+                file_count=len(extracted),
+                source_url=download_url,
             )
 
             return ExtractedArchive(

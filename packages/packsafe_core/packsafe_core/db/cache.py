@@ -35,7 +35,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse
 
-from sqlalchemy import delete
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from ..config import settings
@@ -159,6 +159,17 @@ def _package_hint(url: str) -> tuple[str | None, str | None]:
                 version = parts[i + 3].removesuffix(":dependencies")
             return name, version
     return None, None
+
+
+@dataclass(frozen=True)
+class EvidenceCacheStats:
+    """Snapshot for `packsafe cache status` (counts only — never payloads)."""
+
+    total_rows: int
+    by_source: dict[str, int]
+    expired_rows: int  # prunable right now via prune_expired()
+    earliest_fetched_at: datetime | None
+    latest_fetched_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -356,6 +367,48 @@ class ResponseCacheStore:
             )
             await session.commit()
         return True
+
+    async def stats(self) -> EvidenceCacheStats:
+        """Counts for status reporting. Ensures schema exists (idempotent),
+        so a fresh machine reports zeros instead of a missing-table error."""
+        await self.ensure_schema()
+        _, factory = self._resolve_engine_and_factory()
+        now = _aware(self._now())
+        async with factory() as session:
+            total = (await session.execute(
+                select(func.count()).select_from(EvidenceCache)
+            )).scalar_one()
+            by_source = {
+                str(src): int(cnt)
+                for src, cnt in (await session.execute(
+                    select(EvidenceCache.source, func.count())
+                    .group_by(EvidenceCache.source)
+                )).all()
+            }
+            expired = (await session.execute(
+                select(func.count()).select_from(EvidenceCache)
+                .where(EvidenceCache.expires_at < now)
+            )).scalar_one()
+            lo, hi = (await session.execute(
+                select(func.min(EvidenceCache.fetched_at),
+                       func.max(EvidenceCache.fetched_at))
+            )).one()
+        return EvidenceCacheStats(
+            total_rows=int(total),
+            by_source=by_source,
+            expired_rows=int(expired),
+            earliest_fetched_at=_aware(lo) if lo else None,
+            latest_fetched_at=_aware(hi) if hi else None,
+        )
+
+    async def clear(self) -> int:
+        """Deletes every cached response; returns rows removed. Schema stays."""
+        await self.ensure_schema()
+        _, factory = self._resolve_engine_and_factory()
+        async with factory() as session:
+            result = await session.execute(delete(EvidenceCache))
+            await session.commit()
+            return result.rowcount or 0
 
     async def prune_expired(self) -> int:
         """Deletes all expired rows; returns rows deleted. (Init/batch hook.)"""

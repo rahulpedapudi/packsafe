@@ -236,3 +236,46 @@ class TestStageFindingsCache:
         assert second.static_analysis == first.static_analysis  # identical replay
         assert second.license_file_found is True
         assert cache.get_findings(sha) is not None
+
+
+class TestArchiveMaintenance:
+    def test_stats_counts_entries_findings_bytes(self, tmp_path):
+        cache = ArchiveCache(tmp_path)
+        src = _tree(tmp_path / "src")
+        cache.publish(SHA, src, size_bytes=10, file_count=2, source_url="u")
+        evidence = StaticAnalysisEvidence(archive_sha256=SHA, archive_size_bytes=10)
+        assert cache.put_findings(SHA, evidence)
+
+        stats = cache.stats()
+        assert stats.entries == 1
+        assert stats.findings_count == 1
+        assert stats.total_bytes > 0
+        assert stats.oldest_at is not None and stats.newest_at is not None
+
+    def test_prune_older_than_removes_aged_entry_only(self, tmp_path):
+        import os
+        import time
+
+        cache = ArchiveCache(tmp_path)
+        src = _tree(tmp_path / "src")
+        cache.publish(SHA, src, size_bytes=10, file_count=2, source_url="u")
+        other = "b" * 64
+        cache.publish(other, src, size_bytes=10, file_count=2, source_url="u")
+
+        old = time.time() - 40 * 86400
+        os.utime(tmp_path / SHA, (old, old))
+
+        removed, freed = cache.prune_older_than(days=30)
+        assert removed == 1
+        assert freed > 0
+        assert cache.load_extracted(SHA) is None
+        assert cache.load_extracted(other) is not None
+
+    def test_clear_removes_everything(self, tmp_path):
+        cache = ArchiveCache(tmp_path)
+        src = _tree(tmp_path / "src")
+        cache.publish(SHA, src, size_bytes=10, file_count=2, source_url="u")
+        entries, freed = cache.clear()
+        assert entries == 1 and freed > 0
+        assert cache.stats().entries == 0
+        assert cache.load_extracted(SHA) is None

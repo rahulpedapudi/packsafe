@@ -42,7 +42,8 @@ import logging
 import re
 import shutil
 import tempfile
-from dataclasses import asdict
+import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..config import settings
@@ -67,6 +68,17 @@ def normalize_sha256(value: str | None) -> str | None:
         return None
     normalized = value.strip().lower()
     return normalized if _SHA256_RE.match(normalized) else None
+
+
+@dataclass(frozen=True)
+class ArchiveCacheStats:
+    """Snapshot for `packsafe cache status` (counts/sizes only)."""
+
+    entries: int
+    total_bytes: int  # extracted trees + findings/meta, all files under entries
+    findings_count: int
+    oldest_at: float | None  # entry dir mtime (epoch seconds)
+    newest_at: float | None
 
 
 class ArchiveCache:
@@ -258,3 +270,93 @@ class ArchiveCache:
                 e,
             )
             return False
+
+    # -- maintenance (packsafe cache status/prune/clear) -------------------------
+
+    def _entry_dirs(self) -> list[Path]:
+        """Complete entry dirs (validated names only; staging dirs excluded)."""
+        if not self.root.is_dir():
+            return []
+        return [
+            d
+            for d in self.root.iterdir()
+            if d.is_dir() and _SHA256_RE.match(d.name)
+        ]
+
+    def stats(self) -> ArchiveCacheStats:
+        """Counts/sizes for status reporting. Read-only; missing root = zeros."""
+        entries = self._entry_dirs()
+        total = 0
+        findings = 0
+        mtimes: list[float] = []
+        for entry in entries:
+            if (entry / "findings.json").is_file():
+                findings += 1
+            try:
+                mtimes.append(entry.stat().st_mtime)
+            except OSError:
+                pass
+            for f in entry.rglob("*"):
+                if f.is_file():
+                    try:
+                        total += f.stat().st_size
+                    except OSError:
+                        pass
+        return ArchiveCacheStats(
+            entries=len(entries),
+            total_bytes=total,
+            findings_count=findings,
+            oldest_at=min(mtimes) if mtimes else None,
+            newest_at=max(mtimes) if mtimes else None,
+        )
+
+    def prune_older_than(self, days: float, *, now: float | None = None) -> tuple[int, int]:
+        """Deletes entries (and stale staging dirs) older than `days` by dir mtime.
+
+        Returns (entries_removed, bytes_freed_estimated_from_stats_walk).
+        Age-based only: entries are immutable-valid, so recency is a size
+        policy, never a correctness one. Staging dirs (.tmp-*) older than
+        the cutoff are crash leftovers and go too; fresh staging (a live
+        publish in another process) is untouched.
+        """
+        if not self.enabled or days < 0:
+            return 0, 0
+        cutoff = (time.time() if now is None else now) - days * 86400
+        removed = 0
+        freed = 0
+        candidates: list[Path] = []
+        if self.root.is_dir():
+            candidates = [
+                d
+                for d in self.root.iterdir()
+                if d.is_dir()
+                and (_SHA256_RE.match(d.name) or d.name.startswith(".tmp-"))
+            ]
+        for entry in candidates:
+            try:
+                if entry.stat().st_mtime >= cutoff:
+                    continue
+                freed += sum(
+                    f.stat().st_size for f in entry.rglob("*") if f.is_file()
+                )
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+            except OSError:
+                continue
+        return removed, freed
+
+    def clear(self) -> tuple[int, int]:
+        """Deletes every entry + staging dir. Returns (entries, bytes_freed).
+
+        The root itself is left in place (publish recreates as needed);
+        config/logs/KEV are outside this cache and untouched.
+        """
+        if not self.enabled or not self.root.is_dir():
+            return 0, 0
+        before = self.stats()
+        for d in list(self.root.iterdir()):
+            if d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
+            elif d.is_file():
+                d.unlink(missing_ok=True)
+        return before.entries, before.total_bytes

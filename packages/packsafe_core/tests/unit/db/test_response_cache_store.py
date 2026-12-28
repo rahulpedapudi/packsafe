@@ -179,3 +179,25 @@ class TestHostPolicy:
 
     def test_unknown_host_not_cached(self):
         assert policy_for_host("example.com") == (None, None)
+
+
+class TestStatsAndClear:
+    @pytest.mark.asyncio
+    async def test_stats_counts_by_source_and_expired(self, store, clock):
+        await _put(store, key="v1:a", ttl=1.0)
+        await _put(store, key="v1:b", ttl=1.0)
+        clock[0] += timedelta(hours=2)  # both expire (put() itself sweeps expired rows)
+        stats = await store.stats()
+        assert stats.total_rows == 2
+        assert stats.by_source == {"registry": 2}
+        assert stats.expired_rows == 2
+        assert stats.earliest_fetched_at is not None
+        assert stats.latest_fetched_at is not None
+
+    @pytest.mark.asyncio
+    async def test_clear_empties_and_counts(self, store):
+        await _put(store, key="v1:a")
+        await _put(store, key="v1:b")
+        assert await store.clear() == 2
+        assert (await store.stats()).total_rows == 0
+        assert await store.get("v1:a") is None

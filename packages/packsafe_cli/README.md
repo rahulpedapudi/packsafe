@@ -22,16 +22,20 @@ packsafe inspect django -V 5.2.8      # every piece of evidence, with provenance
 packsafe install --pip requests       # gate, then install into the current environment
 packsafe install --uv requests        # same, via uv
 packsafe audit                       # score this project's deps (lockfile wins when present)
+packsafe cache status                # inspect local caches (db, archives, KEV)
+packsafe cache prune                 # delete expired cache entries
+packsafe cache clear                 # wipe local caches (prompts; --yes to skip)
+packsafe doctor                      # environment/cache/service diagnostics
 ```
 
 `install` is the part that matters. It refuses to install a package the policy blocks,
 asks before installing one with warnings, and installs silently when it is safe:
 
-| Result | What happens |
-| --- | --- |
-| No blocking signals | Installed |
-| Warnings found | Prompts first (default: no). `--yes` for unattended use |
-| Blocked by policy | Refused, exit code 4 |
+| Result              | What happens                                            |
+| ------------------- | ------------------------------------------------------- |
+| No blocking signals | Installed                                               |
+| Warnings found      | Prompts first (default: no). `--yes` for unattended use |
+| Blocked by policy   | Refused, exit code 4                                    |
 
 Exit codes: `0` success · `1` not found or internal error · `2` registry unreachable ·
 `3` bad package data · `4` blocked by policy · `5` no install target, or the package

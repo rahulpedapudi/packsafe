@@ -6,6 +6,8 @@ from packsafe_core.logging_config import setup_logging
 
 from .commands.analyze import app as analyze_app
 from .commands.audit import app as audit_app
+from .commands.cache import app as cache_app
+from .commands.doctor import app as doctor_app
 from .commands.init import app as init_app
 from .commands.inspect import app as inspect_app
 from .commands.install import app as install_app
@@ -72,6 +74,8 @@ app.add_typer(inspect_app)
 app.add_typer(analyze_app)
 app.add_typer(install_app)
 app.add_typer(audit_app)
+app.add_typer(cache_app)
+app.add_typer(doctor_app)
 
 if __name__ == "__main__":
     app()

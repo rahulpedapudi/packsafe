@@ -4,9 +4,11 @@ A security tool that installs packages must never hang a pipeline. Every prompt 
 through here so the "can we ask?" decision is made in exactly one place: a terminal that
 can answer is the only place a question is allowed to exist.
 
-Only ``install`` prompts. It is about to modify an environment, so asking permission is
-the point rather than an obstacle. ``analyze`` and ``inspect`` never ask: they report, and
-a report that stops for a keypress would hang in CI and would produce different output
+Only ``install`` prompts, plus destructive local-state changes like
+``cache clear``: both are about to modify something the permission question
+protects (an environment, cached data), so asking is the point there.
+``analyze``, ``inspect`` and ``audit`` never ask: they report, and a report
+that stops for a keypress would hang in CI and would produce different output
 depending on whether a human was watching.
 """
 

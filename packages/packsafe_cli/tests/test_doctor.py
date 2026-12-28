@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import time
 
-import httpx
 import pytest
 import pytest_asyncio
 import typer
@@ -66,7 +65,7 @@ class TestCollectChecks:
             ttl_hours=24,
         )
         rows = await doctor_cmd.collect_checks(
-            store=store, archive_cache=ArchiveCache(tmp_path / "archives"), backend_ok=True
+            store=store, archive_cache=ArchiveCache(tmp_path / "archives")
         )
         by_name = {r.name: r for r in rows}
         assert all(r.status == "ok" for r in rows), by_name
@@ -79,11 +78,9 @@ class TestCollectChecks:
         kev = tmp_path / "kev_catalog.json"
         kev.write_text(json.dumps({"fetched_at": time.time() - 30 * 3600, "entries": []}))
         rows = await doctor_cmd.collect_checks(
-            store=store, archive_cache=ArchiveCache(tmp_path / "archives"), backend_ok=False
+            store=store, archive_cache=ArchiveCache(tmp_path / "archives")
         )
         by_name = {r.name: r for r in rows}
-        assert by_name["GitHub token"].status == "warn"
-        assert by_name["Explain backend"].status == "warn"
         assert by_name["KEV catalog"].status == "warn"
         assert all(r.status != "fail" for r in rows)
 
@@ -92,26 +89,10 @@ class TestCollectChecks:
         rows = await doctor_cmd.collect_checks(
             store=_BrokenStore(),  # type: ignore[arg-type]
             archive_cache=ArchiveCache(tmp_path / "archives"),
-            backend_ok=True,
         )
         by_name = {r.name: r for r in rows}
         assert by_name["Evidence cache"].status == "fail"
         assert "cache clear" in by_name["Evidence cache"].detail
-
-
-class TestBackendProbe:
-    def test_probe_true_on_200(self):
-        transport = httpx.MockTransport(lambda r: httpx.Response(200, json={}))
-        assert doctor_cmd._check_backend("http://x.test", transport=transport) is True
-
-    def test_probe_false_on_500_and_on_error(self):
-        bad = httpx.MockTransport(lambda r: httpx.Response(500))
-        assert doctor_cmd._check_backend("http://x.test", transport=bad) is False
-
-        def boom(request):
-            raise httpx.ConnectError("refused", request=request)
-
-        assert doctor_cmd._check_backend("http://x.test", transport=httpx.MockTransport(boom)) is False
 
 
 class TestDoctorCommand:
@@ -122,7 +103,6 @@ class TestDoctorCommand:
         monkeypatch.setattr(
             doctor_cmd, "_make_archive_cache", lambda: ArchiveCache(tmp_path / "a")
         )
-        monkeypatch.setattr(doctor_cmd, "_check_backend", lambda url: True)
 
         with pytest.raises(typer.Exit) as exc:
             doctor_cmd.doctor()
@@ -136,7 +116,6 @@ class TestDoctorCommand:
 
         console = Console(width=100, force_terminal=True, no_color=True, record=True)
         monkeypatch.setattr(doctor_cmd, "console", console)
-        monkeypatch.setattr(doctor_cmd, "_check_backend", lambda url: False)
         monkeypatch.setattr(doctor_cmd, "_make_store", lambda: _OkStore())
         monkeypatch.setattr(
             doctor_cmd, "_make_archive_cache", lambda: ArchiveCache(tmp_path / "a")
@@ -179,7 +158,6 @@ class TestDoctorFix:
         monkeypatch.setattr(
             doctor_cmd, "_make_archive_cache", lambda: ArchiveCache(tmp_path / "a")
         )
-        monkeypatch.setattr(doctor_cmd, "_check_backend", lambda url: True)
         monkeypatch.setenv("GITHUB_TOKEN", "x")
         return console
 

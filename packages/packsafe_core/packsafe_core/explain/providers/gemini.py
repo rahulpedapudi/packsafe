@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from ...sources.http_session import sanitize_no_proxy_env
 from ..provider import Completion, CompletionRequest, ExplainError
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,8 @@ class GeminiProvider:
         url = f"{self.base_url}/models/{model}:generateContent"
 
         try:
+            if self._client is None:
+                sanitize_no_proxy_env()  # bracketed NO_PROXY crashes httpx at construction
             client = self._client or httpx.AsyncClient(timeout=self.timeout)
             async with client:
                 response = await client.post(url, json=payload, headers=headers)

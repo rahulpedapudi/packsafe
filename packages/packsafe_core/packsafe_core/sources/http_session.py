@@ -17,6 +17,10 @@ WHAT IT DOES:
   can still proceed in parallel with each other.
 * Counts requests per host (:meth:`HttpSession.request_count`) so benchmarks
   and tests can prove call counts instead of guessing.
+* Sanitizes bracketed-IPv6 `NO_PROXY` entries before client construction
+  (``sanitize_no_proxy_env``) — httpx otherwise crashes on `[::1]` — and
+  falls back to ``trust_env=False`` if proxy env is otherwise unparseable.
+  System proxies remain honored in the normal case.
 
 WHAT IT DELIBERATELY DOES NOT DO:
 * No retries: retry/backoff policy differs per source (GitHub parses
@@ -44,6 +48,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import re
 from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -80,6 +86,49 @@ def _host_of(url: str | httpx.URL) -> str:
     return urlparse(str(url)).hostname or ""
 
 
+# A bracketed IPv6 literal as it appears in NO_PROXY on some systems:
+# "[::1]", "[2001:db8::1]:8080", optionally with a leading dot (".[::1]").
+_BRACKETED_IPV6_RE = re.compile(r"^(\.?)\[(.+)\](?::\d+)?$")
+
+
+def sanitize_no_proxy_env() -> None:
+    """Rewrites bracketed IPv6 entries in NO_PROXY/no_proxy to bare form.
+
+    WHY: httpx (trust_env=True, the default) parses the lowercase `no_proxy`
+    at AsyncClient construction and misreads "[::1]" as host "" with port
+    ":1]", raising `InvalidURL: Invalid port` — the client, and therefore
+    any analysis, dies before a single request is made. The bracketed form
+    is what several tools write and what curl accepts; httpx wants "::1".
+
+    WHAT: for each of NO_PROXY/no_proxy present in the environment, strip
+    brackets (and any :port suffix — NO_PROXY matching is by host) from
+    entries matching ^\\.?\\[addr\\](:\\d+)?$, preserving a leading dot.
+    Idempotent; a no-op (no env write at all) when nothing is bracketed,
+    so normal environments are never mutated. Call before constructing
+    any httpx client that relies on trust_env.
+    """
+    for var in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(var)
+        if not raw or "[" not in raw:
+            continue
+        entries: list[str] = []
+        changed = False
+        for entry in raw.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            match = _BRACKETED_IPV6_RE.match(entry)
+            if match:
+                entries.append(f"{match.group(1)}{match.group(2)}")
+                changed = True
+            else:
+                entries.append(entry)
+        if changed:
+            cleaned = ",".join(entries)
+            os.environ[var] = cleaned
+            logger.debug("sanitized %s for httpx: %r -> %r", var, raw, cleaned)
+
+
 class HttpSession:
     """A pooled HTTP client plus per-host in-flight caps. See module docstring."""
 
@@ -106,12 +155,31 @@ class HttpSession:
         # An injected client is borrowed (caller owns/closes it); a client we
         # build from transport/timeout/limits is ours to close in aclose().
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(
-            timeout=timeout if timeout is not None else DEFAULT_TIMEOUT,
-            follow_redirects=True,
-            transport=transport,
-            limits=limits or DEFAULT_LIMITS,
-        )
+        if client is not None:
+            self._client = client
+        else:
+            # Sanitize first (see sanitize_no_proxy_env): a bracketed-IPv6
+            # NO_PROXY crashes httpx's env parsing at construction time.
+            sanitize_no_proxy_env()
+            client_kwargs = dict(
+                timeout=timeout if timeout is not None else DEFAULT_TIMEOUT,
+                follow_redirects=True,
+                transport=transport,
+                limits=limits or DEFAULT_LIMITS,
+            )
+            try:
+                self._client = httpx.AsyncClient(**client_kwargs)
+            except (httpx.InvalidURL, ValueError) as e:
+                # Belt and braces for other malformed proxy env values the
+                # sanitizer doesn't know about: losing proxy support for
+                # this run beats dying before analysis starts.
+                logger.warning(
+                    "httpx client creation failed (%s: %s); retrying with "
+                    "trust_env=False (system proxies ignored for this run)",
+                    type(e).__name__,
+                    e,
+                )
+                self._client = httpx.AsyncClient(trust_env=False, **client_kwargs)
         self._per_host_limit = per_host_limit
         self._host_limits = host_limits or {}
         # Semaphores are created lazily inside async methods: asyncio primitives

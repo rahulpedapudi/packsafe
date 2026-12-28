@@ -19,7 +19,7 @@ import httpx
 
 from ..tracing import fmt_duration, log_http
 from .archive_cache import ArchiveCache
-from .http_session import HttpSession
+from .http_session import HttpSession, sanitize_no_proxy_env
 from .safe_archive import ArchiveSecurityError, SafeArchiveExtractor
 
 logger = logging.getLogger(__name__)
@@ -99,6 +99,7 @@ class ArchiveCollector:
     def _get_client(self) -> httpx.AsyncClient:
         """Lazily create one shared client so connections are pooled and reused."""
         if self._client is None or self._client.is_closed:
+            sanitize_no_proxy_env()  # standalone path: bracketed NO_PROXY crashes httpx
             self._client = httpx.AsyncClient(
                 timeout=self.timeout, follow_redirects=True
             )

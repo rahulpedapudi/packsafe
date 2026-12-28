@@ -29,6 +29,7 @@ import httpx
 from packsafe_core.config import settings
 from packsafe_core.explain import Explanation, build_explain_request
 from packsafe_core.models.result import AnalysisOutcome
+from packsafe_core.sources.http_session import sanitize_no_proxy_env
 from rich.console import Console
 
 from .display.explain import render_explanation
@@ -95,6 +96,8 @@ class RemoteExplainer:
             request.final_score,
         )
 
+        if self._client is None:
+            sanitize_no_proxy_env()  # bracketed NO_PROXY crashes httpx at construction
         client = self._client or httpx.AsyncClient(
             timeout=httpx.Timeout(
                 connect=CONNECT_TIMEOUT, read=self.timeout, write=10.0, pool=10.0
